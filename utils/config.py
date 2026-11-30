@@ -60,6 +60,12 @@ def _validate_config(config):
         raise ValueError("network.port 须为 1 至 65535 的整数")
     if type(network["timeout_ms"]) is not int or network["timeout_ms"] <= 0:
         raise ValueError("network.timeout_ms 须为正整数")
+    processing_timeout = network.setdefault("processing_timeout_ms", min(5000, network["timeout_ms"]))
+    capture_timeout = network.setdefault("capture_timeout_ms", min(1000, processing_timeout))
+    if type(processing_timeout) is not int or type(capture_timeout) is not int or not (
+        0 < capture_timeout <= processing_timeout <= network["timeout_ms"]
+    ):
+        raise ValueError("须满足 0 < network.capture_timeout_ms ≤ processing_timeout_ms ≤ timeout_ms")
 
     model = config["model"]
     for field in ("engine", "weights"):
@@ -78,7 +84,40 @@ def _validate_config(config):
     ):
         raise ValueError("detection.target_class_ids 须为非负整数列表或 null")
 
-    check_order = config["tag"]["check_order"]
+    piston = config.setdefault("piston", {})
+    if "nominal_radius_mm" not in piston and piston.get("diameter_mm") is not None:
+        diameter = piston["diameter_mm"]
+        if not (type(diameter) in (int, float) and math.isfinite(diameter) and diameter > 0):
+            raise ValueError("旧配置的 piston.diameter_mm 须为有限正数")
+        piston["nominal_radius_mm"] = diameter / 2
+    radius_mm = piston.get("nominal_radius_mm")
+    if radius_mm is not None and not (
+        type(radius_mm) in (int, float) and math.isfinite(radius_mm) and radius_mm > 0
+    ):
+        raise ValueError("piston.nominal_radius_mm 须为有限正数或 null")
+    tolerance = piston.get("radius_tolerance_percent")
+    if tolerance is not None and (
+        type(tolerance) not in (int, float) or not 0 < tolerance < 100 or radius_mm is None
+    ):
+        raise ValueError("piston.radius_tolerance_percent 须大于 0、小于 100，且须同时配置先验半径")
+    _validate_ratio(piston.setdefault("min_depth_coverage", 0.35), "piston.min_depth_coverage")
+    _validate_ratio(piston.setdefault("min_plane_inlier_ratio", 0.5), "piston.min_plane_inlier_ratio")
+    stationarity = piston.setdefault("stationarity", None)
+    if stationarity is not None:
+        for field in ("sample_count", "min_span_ms"):
+            if type(stationarity[field]) is not int or stationarity[field] <= 0:
+                raise ValueError(f"piston.stationarity.{field} 须为正整数")
+        if stationarity["sample_count"] < 2 or stationarity["min_span_ms"] >= processing_timeout:
+            raise ValueError("静止判定至少取两帧，min_span_ms 须小于处理预算")
+        for field in ("max_shift_px", "max_shift_m"):
+            value = stationarity[field]
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"piston.stationarity.{field} 须为有限正数")
+        _validate_ratio(stationarity["min_iou"], "piston.stationarity.min_iou", positive=True)
+
+    tag = config["tag"]
+    _validate_ratio(tag.setdefault("min_slot_depth_coverage", 0.25), "tag.min_slot_depth_coverage")
+    check_order = tag["check_order"]
     if not isinstance(check_order, list) or any(
         type(index) is not int or not 0 <= index < 18 for index in check_order
     ) or len(set(check_order)) != len(check_order) or not check_order:
@@ -91,3 +130,8 @@ def _validate_config(config):
         raise ValueError("display.scale 须为有限正数")
     if type(display["show_point_cloud"]) is not bool:
         raise ValueError("display.show_point_cloud 须为 true 或 false")
+
+
+def _validate_ratio(value, field, *, positive=False):
+    if type(value) not in (int, float) or not 0 <= value <= 1 or (positive and value == 0):
+        raise ValueError(f"{field} 须为 0 至 1 的数值" + ("，且大于 0" if positive else ""))

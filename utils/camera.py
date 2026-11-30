@@ -1,5 +1,6 @@
 """Capture BGR and raw depth aligned to the same color pixel grid."""
 
+import time
 from typing import NamedTuple, Optional
 
 import cv2
@@ -15,6 +16,11 @@ class RGBDFrame(NamedTuple):
     camera_matrix: Optional[np.ndarray]
     distortion: Optional[np.ndarray]
     depth_scale_m: Optional[float]
+
+
+class Capture(NamedTuple):
+    frame: RGBDFrame
+    received_at: float
 
 
 class RGBDCamera:
@@ -38,22 +44,37 @@ class RGBDCamera:
         return self.backend.factory_rgb_intrinsics()
 
     def read(self, timeout_ms=1000):
-        images = self.backend.read(timeout_ms)
-        if images is None:
-            return None
-        color, depth, depth_scale_m = images
+        capture = self.read_capture(timeout_ms)
+        return None if capture is None else capture.frame
+
+    def read_capture(self, timeout_ms, *, fresh=False):
+        if fresh:
+            deadline = time.monotonic() + timeout_ms / 1000
+            if not self.backend.discard_pending(deadline):
+                return None
+        while True:
+            if fresh:
+                timeout_ms = int((deadline - time.monotonic()) * 1000)
+                if timeout_ms <= 0:
+                    return None
+            images = self.backend.read(timeout_ms)
+            if images is not None:
+                break
+            if not fresh:
+                return None
+        color, depth, depth_scale_m, received_at = images
         width, height = self.image_size
         if color.shape != (height, width, 3) or color.dtype != np.uint8:
             raise RuntimeError(f"{self.name} 彩色帧与配置不符：{color.shape} {color.dtype}")
         if not self.enable_depth:
-            return RGBDFrame(color, None, None, None, None)
+            return Capture(RGBDFrame(color, None, None, None, None), received_at)
         if depth.shape != (height, width) or depth.dtype != np.uint16:
             raise RuntimeError(f"{self.name} 深度对齐尺寸或格式异常：{depth.shape} {depth.dtype}")
         if not np.isfinite(depth_scale_m) or depth_scale_m <= 0:
             raise RuntimeError(f"{self.name} 深度比例无效：{depth_scale_m}")
         if self.intrinsics is None:
             self.intrinsics = self.factory_rgb_intrinsics()
-        return RGBDFrame(color, depth, *self.intrinsics, depth_scale_m)
+        return Capture(RGBDFrame(color, depth, *self.intrinsics, depth_scale_m), received_at)
 
 
 def _calibrated_intrinsics(data, name):
@@ -109,21 +130,26 @@ class _RealSense:
     def stop(self):
         self.pipeline.stop()
 
+    def discard_pending(self, deadline):
+        self.pipeline.poll_for_frames()  # Fetches the latest queued set and drops older sets.
+        return time.monotonic() < deadline
+
     def read(self, timeout_ms):
         ready, frames = self.pipeline.try_wait_for_frames(timeout_ms)
         if not ready:
             return None
+        received_at = time.monotonic()
         if self.align is not None:
             frames = self.align.process(frames)
         color = frames.get_color_frame()
         if not color:
             return None
         if self.align is None:
-            return np.array(color.get_data()), None, None
+            return np.array(color.get_data()), None, None, received_at
         depth = frames.get_depth_frame()
         if not depth:
             return None
-        return np.array(color.get_data()), np.array(depth.get_data()), float(depth.get_units())
+        return np.array(color.get_data()), np.array(depth.get_data()), float(depth.get_units()), received_at
 
     def factory_rgb_intrinsics(self):
         color_profile = self.profile.get_stream(self.rs.stream.color).as_video_stream_profile()
@@ -197,10 +223,17 @@ class _Orbbec:
     def stop(self):
         self.pipeline.stop()
 
+    def discard_pending(self, deadline):
+        while time.monotonic() < deadline:
+            if not self.pipeline.wait_for_frames(1):
+                return True
+        return False
+
     def read(self, timeout_ms):
         frames = self.pipeline.wait_for_frames(timeout_ms)
         if not frames:
             return None
+        received_at = time.monotonic()
         if self.align is not None:
             aligned = self.align.process(frames)
             if not aligned:
@@ -213,7 +246,7 @@ class _Orbbec:
         if not color:
             return None
         if self.align is None:
-            return self._color_to_bgr(color), None, None
+            return self._color_to_bgr(color), None, None, received_at
 
         depth = frames.get_depth_frame()
         if not depth:
@@ -221,7 +254,8 @@ class _Orbbec:
         depth_image = np.frombuffer(depth.get_data(), dtype=np.uint16).reshape(
             depth.get_height(), depth.get_width()
         )
-        return self._color_to_bgr(color), depth_image.copy(), float(depth.get_depth_scale()) / 1000.0
+        scale_m = float(depth.get_depth_scale()) / 1000.0
+        return self._color_to_bgr(color), depth_image.copy(), scale_m, received_at
 
     def _color_to_bgr(self, frame):
         width, height = frame.get_width(), frame.get_height()

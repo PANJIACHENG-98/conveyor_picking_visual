@@ -70,20 +70,33 @@ python main_robot.py
 空位检测发 `{"task": "1"}`。下面是一条工件定位成功的示例回复。
 
 ```json
-{"task": "0", "msg": "ok", "xyz": [0.751, 0.028, 0.303], "radius": 0.023}
+{"task": "0", "msg": "ok", "xyz": [0.751, 0.028, 0.303], "radius": 0.039}
 ```
 
 - `xyz` 是机器人头部末端坐标系下的 `[x, y, z]`，单位为米。
 - `radius` 是工件平面内点到中心距离的 95% 分位数，单位为米。空位任务的 `radius` 为 `null`。
 - 控制器只在 `msg` 为 `ok` 且 `xyz` 有三个有效数值时使用坐标。任务失败时 `xyz` 和 `radius` 为 `null`。
 
+需要结构化诊断时，可以给原有请求加 `request_id`，例如 `{"task":"0","request_id":"pick-001"}`。回复额外带请求回显、`server_boot_id`、`action_status`、`error_code`、`observation_code`、`usable` 及采集信息。带坐标的采集记录用 `frame_id=robot_head` 标明视觉端已应用手眼外参。空位成功时会附带固定格号 `slot_id`。
+
+视觉服务接收任务后清理 SDK 中已排队的帧，再等待新的一组对齐帧。`frame_age_ms` 按 Jetson 单调时钟从 SDK 帧交付时刻计时。`network.processing_timeout_ms` 是服务端处理预算，`network.capture_timeout_ms` 限制单次取帧，`network.timeout_ms` 是客户端等待上限。请求可用 `timeout_ms` 缩短处理预算，或用 `robot_stationary=false` 明确拒绝在机器人运动中采集。
+
+任务 0 用 `piston.nominal_radius_mm` 设置活塞先验半径，用 `piston.radius_tolerance_percent` 设置允许的相对偏差。当前 40 mm、12.5% 对应 35–45 mm，含两个端点。超差的候选会被跳过，继续检查下一个候选。`radius` 返回点云实测的有效半径，扩展回复另附 `nominal_radius_m`。这是视觉筛选的初始阈值，可用现场活塞样本验证后再调整。
+
+若需启用多帧静止判定，现场设定 `piston.stationarity` 的 `sample_count`、`min_span_ms`、`min_iou`、`max_shift_px` 和 `max_shift_m`。留空时沿用单帧检测，静止状态为 `null`。
+
 | 常见状态 | 含义 |
 | --- | --- |
 | `no_target` | 工件检测区域里没有符合阈值的目标 |
-| `no_valid_plane` | 检测到了工件，深度点云未能拟合有效平面 |
-| `tag_incomplete` / `tag_plane_incomplete` | 四个标签未全部识别，或标签深度不足以恢复四个三维中心 |
+| `outside_roi` | 检测到的工件都在抓取区域外 |
+| `no_valid_plane` | 候选工件的深度覆盖率或平面拟合质量不足 |
+| `radius_out_of_range` | 有合格平面的候选全部超出先验半径允许范围 |
+| `target_moving` / `target_unstable` | 多帧中目标移动，或无法连续确认同一目标 |
+| `tag_incomplete` / `tag_plane_incomplete` / `tag_ambiguous` | 标签缺失、深度不足或出现重复标签 ID |
+| `slot_unverified` | 码位超出画面、深度不足或疑似被遮挡，且当前没有可用空位 |
 | `no_empty_roi` | 按配置顺序检查后没有可返回的空位 |
 | `calibration_required` | 当前相机配置未填写手眼外参，服务暂时无法返回末端坐标 |
+| `camera_unavailable` / `capture_failed` / `processing_timeout` | 相机未就绪、未取得有效帧或处理结果超过预算 |
 
 ## 调试现场画面
 

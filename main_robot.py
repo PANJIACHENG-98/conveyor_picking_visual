@@ -1,5 +1,8 @@
 """Send vision requests from an interactive robot test client."""
 
+import math
+from uuid import uuid4
+
 import zmq
 
 from utils.config import load_config
@@ -25,7 +28,7 @@ class VisionTaskClient:
         print(f"[ZMQ] REQ 已连接：{self.server_address}")
 
     def request(self, task):
-        payload = {"task": str(task)}
+        payload = {"task": str(task), "request_id": uuid4().hex}
         print(f"[SEND] {payload}")
         self.socket.send_json(payload)
         if not self.socket.poll(self.timeout_ms, zmq.POLLIN):
@@ -33,7 +36,19 @@ class VisionTaskClient:
             # REQ 必须收到回复才能再次发送，超时后重建连接。
             self.connect()
             return None
-        return self.socket.recv_json()
+        try:
+            result = self.socket.recv_json()
+        except ValueError as error:
+            print(f"[ERROR] 视觉回复无法解析：{error}")
+            return None
+        if (
+            not isinstance(result, dict)
+            or ("task" in result and result["task"] != payload["task"])
+            or ("request_id" in result and result["request_id"] != payload["request_id"])
+        ):
+            print("[ERROR] 视觉回复与本次请求不匹配")
+            return None
+        return result
 
     def close(self):
         if self.socket is not None:
@@ -47,15 +62,25 @@ def print_result(result):
     print(f"[RECV] {result}")
     if result.get("msg") != "ok":
         return
+    if "action_status" in result and (
+        result["action_status"] != 1002 or result.get("error_code") != 0
+        or result.get("usable") is not True or result.get("observation_code") != 0
+    ):
+        print("[WARN] 视觉回复状态不一致")
+        return
 
     xyz = result.get("xyz")
-    if not isinstance(xyz, (tuple, list)) or len(xyz) != 3:
+    if not isinstance(xyz, (tuple, list)) or len(xyz) != 3 or any(
+        type(value) not in (int, float) or not math.isfinite(value) for value in xyz
+    ):
         print("[WARN] msg=ok，但 xyz 格式错误")
         return
-    x, y, z = map(float, xyz)
+    x, y, z = xyz
     print(f"[RECV] 坐标：x={x:.6f} m，y={y:.6f} m，z={z:.6f} m")
-    if result.get("radius") is not None:
-        print(f"[RECV] 平面半径：{float(result['radius']):.6f} m")
+    for field, label in (("radius", "平面有效半径"), ("nominal_radius_m", "活塞先验半径")):
+        radius = result.get(field)
+        if type(radius) in (int, float) and math.isfinite(radius) and radius > 0:
+            print(f"[RECV] {label}：{radius:.6f} m")
 
 
 def main():

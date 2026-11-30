@@ -202,31 +202,22 @@ def run_item_task(
     detection_settings,
     remote_mode=False,
     show_cloud=False,
+    *,
+    piston=None,
+    save_debug=True,
 ):
-    """
-    单次 item 检测任务。
+    """Find the closest valid piston and return its point in camera coordinates."""
+    piston = piston or {}
+    nominal_radius_mm = piston.get("nominal_radius_mm")
+    tolerance_percent = piston.get("radius_tolerance_percent")
+    radius_range_m = None
+    if nominal_radius_mm is not None and tolerance_percent is not None:
+        tolerance_mm = nominal_radius_mm * (tolerance_percent / 100)
+        radius_range_m = (
+            (nominal_radius_mm - tolerance_mm) / 1000,
+            (nominal_radius_mm + tolerance_mm) / 1000,
+        )
 
-    规则：
-        1. YOLO 检测整张图，保留检测框中心位于抓取区域内的目标。
-        2. 按检测框中心到整张图底边中点的距离从近到远排序。
-        3. 逐个恢复 ROI 点云并拟合平面。
-        4. 第一个成功拟合平面的目标作为抓取目标。
-        5. 当前抓取目标显示红框，其他候选目标显示绿框。
-
-    返回：
-        成功：
-            {
-                "msg": "ok",
-                "xyz": [x, y, z],
-                "radius": radius
-            }
-
-        失败：
-            {
-                "msg": "no_target" 或 "no_valid_plane",
-                "xyz": None
-            }
-    """
     color_image, depth_image, camera_k, distortion, depth_scale_m = frame
     frame_detections = detect_objects(model=model, image=color_image, **detection_settings)
 
@@ -235,48 +226,18 @@ def run_item_task(
     for detection in sort_detections_by_pick_priority(frame_detections, color_image.shape):
         center_x, center_y = get_detection_center(detection)
         if x1 <= center_x < x2 and y1 <= center_y < y2:
-            # Keep the depth points used for localization within the pick region.
-            clipped_box = np.clip(
-                detection["bbox_xyxy"], [x1, y1, x1, y1], [x2, y2, x2, y2]
-            )
-            detections.append({**detection, "bbox_xyxy": clipped_box})
+            box = np.clip(detection["bbox_xyxy"], [x1, y1, x1, y1], [x2, y2, x2, y2])
+            detections.append({**detection, "bbox_xyxy": box, "original_box": detection["bbox_xyxy"]})
 
-    print("=" * 70)
-    print(f"[ITEM] 检测目标数量：{len(detections)}")
-
-    if not detections:
-        print("[ITEM] 当前帧没有检测到目标")
-
-        save_and_show_detection_result(
-            color_image=color_image,
-            detections=detections,
-            class_names=model.names,
-            selected_index=None,
-            remote_mode=remote_mode,
-            roi=roi,
-        )
-
-        return {
-            "msg": "no_target",
-            "xyz": None,
-        }
+    print(f"[ITEM] ROI 内候选数：{len(detections)}")
+    if frame_detections and not detections:
+        failure = "outside_roi"
+    elif not frame_detections:
+        failure = "no_target"
+    else:
+        failure = "no_valid_plane"
 
     for index, detection in enumerate(detections):
-        class_name = get_class_name(
-            model.names,
-            detection["class_id"],
-        )
-
-        score = detection["confidence"]
-
-        print("-" * 70)
-
-        print(
-            f"[ITEM] ROI {index}："
-            f"class={class_name}，"
-            f"conf={score:.4f}"
-        )
-
         pcd_roi, used_box = make_box_point_cloud(
             color_image=color_image,
             depth_image=depth_image,
@@ -288,109 +249,80 @@ def run_item_task(
             min_depth_m=MIN_DEPTH_M,
             max_depth_m=MAX_DEPTH_M,
         )
+        if used_box is None or not len(pcd_roi.points):
+            continue
 
-        print(f"[ITEM] 检测框：{used_box}")
-        print(f"[ITEM] ROI 原始点云数量：{len(pcd_roi.points)}")
+        left, top, right, bottom = used_box
+        depth_coverage = len(pcd_roi.points) / ((right - left) * (bottom - top))
+        if depth_coverage < piston.get("min_depth_coverage", 0.35):
+            print(f"[ITEM] 候选 {index} 深度有效比例不足：{depth_coverage:.3f}")
+            continue
 
-        plane_result = fit_plane_and_normal(
+        plane = fit_plane_and_normal(
             pcd=pcd_roi,
             distance_threshold_m=PLANE_DISTANCE_THRESHOLD_M,
             min_points=PLANE_MIN_POINTS,
             num_iterations=PLANE_NUM_ITERATIONS,
         )
-
-        if plane_result is None:
-            print(
-                "[ITEM] 当前 ROI 平面拟合失败，"
-                "继续尝试下一个候选目标"
-            )
-
+        if plane is None:
             continue
 
-        center = plane_result["center"]
-        normal = plane_result["normal"]
-        radius = float(
-            plane_result["radius"]
-        )
+        inlier_ratio = plane["inlier_count"] / len(pcd_roi.points)
+        radius = float(plane["radius"])
+        center = plane["center"]
+        if (
+            inlier_ratio < piston.get("min_plane_inlier_ratio", 0.5)
+            or not np.isfinite(center).all()
+            or center[2] <= 0
+            or not np.isfinite(radius)
+            or radius <= 0
+        ):
+            print(f"[ITEM] 候选 {index} 平面质量不足：内点比例 {inlier_ratio:.3f}")
+            continue
 
-        xyz = [
-            float(center[0]),
-            float(center[1]),
-            float(center[2]),
-        ]
+        if radius_range_m is not None and not radius_range_m[0] <= radius <= radius_range_m[1]:
+            lower_m, upper_m = radius_range_m
+            print(
+                f"[ITEM] 候选 {index} 半径超差：实测 {radius * 1000:.2f} mm，"
+                f"允许 {lower_m * 1000:.2f}–{upper_m * 1000:.2f} mm"
+            )
+            failure = "radius_out_of_range"
+            continue
 
-        print(
-            "[ITEM] 平面中心："
-            f"[{center[0]:.6f}, "
-            f"{center[1]:.6f}, "
-            f"{center[2]:.6f}] m"
-        )
+        result = {
+            "msg": "ok",
+            "xyz": [float(value) for value in center],
+            "radius": radius,
+            "nominal_radius_m": nominal_radius_mm / 1000 if nominal_radius_mm is not None else None,
+            "quality": {
+                "confidence": detection["confidence"],
+                "depth_coverage": depth_coverage,
+                "plane_inlier_ratio": inlier_ratio,
+            },
+            "candidate": {
+                "class_id": detection["class_id"],
+                "bbox_xyxy": [float(value) for value in detection["original_box"]],
+            },
+        }
 
-        print(
-            "[ITEM] 平面反向法向量："
-            f"[{normal[0]:.6f}, "
-            f"{normal[1]:.6f}, "
-            f"{normal[2]:.6f}]"
-        )
-
-        print(
-            f"[ITEM] 平面内点数量："
-            f"{plane_result['inlier_count']}"
-        )
-
-        print(
-            f"[ITEM] 平面有效半径："
-            f"{radius:.6f} m"
-        )
-
-        # 确定抓取目标后再绘制结果：
-        # 当前 index 红框，其他候选框绿色
-        save_and_show_detection_result(
-            color_image=color_image,
-            detections=detections,
-            class_names=model.names,
-            selected_index=index,
-            remote_mode=remote_mode,
-            roi=roi,
-        )
-
+        if save_debug:
+            save_and_show_detection_result(color_image, detections, model.names, index, remote_mode, roi)
         if show_cloud and not remote_mode:
+            class_name = get_class_name(model.names, detection["class_id"])
             visualize_plane_result(
-                result=plane_result,
+                result=plane,
                 title=f"ROI {index}: {class_name}",
                 normal_length_m=NORMAL_LENGTH_M,
                 plane_center_radius_m=PLANE_CENTER_RADIUS_M,
                 camera_origin_radius_m=CAMERA_ORIGIN_RADIUS_M,
                 camera_coordinate_size_m=CAMERA_COORDINATE_SIZE_M,
             )
-
-        result = {
-            "msg": "ok",
-            "xyz": xyz,
-            "radius": radius,
-        }
-
-        print(f"[ITEM RETURN] {result}")
-
         return result
 
-    print("[ITEM] 所有候选目标均未成功拟合平面")
+    if save_debug:
+        save_and_show_detection_result(color_image, detections, model.names, None, remote_mode, roi)
+    return {"msg": failure, "xyz": None, "radius": None}
 
-    # 没有可抓取目标时：
-    # 所有 YOLO 候选框均保持绿色
-    save_and_show_detection_result(
-        color_image=color_image,
-        detections=detections,
-        class_names=model.names,
-        selected_index=None,
-        remote_mode=remote_mode,
-        roi=roi,
-    )
-
-    return {
-        "msg": "no_valid_plane",
-        "xyz": None,
-    }
 
 # ============================================================
 # 独立测试
@@ -427,6 +359,7 @@ def main():
                     result = run_item_task(
                         model, frame, profile["item_roi"], config["detection"],
                         remote_mode=remote_mode, show_cloud=display["show_point_cloud"],
+                        piston=config["piston"],
                     )
                     print(f"[ITEM FINAL] {result}")
     finally:

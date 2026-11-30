@@ -253,6 +253,7 @@ def fit_plane_and_symmetric_box(points):
 
     rng = np.random.default_rng()
     best_inliers = None
+    best_count = 0
 
     for _ in range(PLANE_NUM_ITERATIONS):
         sample = points[rng.choice(len(points), 3, replace=False)]
@@ -266,10 +267,14 @@ def fit_plane_and_symmetric_box(points):
         distance = np.abs(points @ normal - np.dot(sample[0], normal))
         inliers = distance <= PLANE_DISTANCE_THRESHOLD_M
 
-        if best_inliers is None or np.count_nonzero(inliers) > np.count_nonzero(best_inliers):
+        count = np.count_nonzero(inliers)
+        if count > best_count:
             best_inliers = inliers
+            best_count = count
+            if count == len(points):
+                break
 
-    if best_inliers is None or np.count_nonzero(best_inliers) < PLANE_MIN_POINTS:
+    if best_count < PLANE_MIN_POINTS:
         return None
 
     plane_points = points[best_inliers]
@@ -708,31 +713,28 @@ def create_sphere(center, radius, color):
     sphere.paint_uniform_color(color)
     return sphere
 
-def detect_grid_items(item_model, color_image, roi, detection_settings):
-    detections = detect_objects_in_roi(model=item_model, image=color_image, roi=roi, **detection_settings)
-    centers = [get_detection_center(detection) for detection in detections]
-    return detections, centers
-
-def extract_and_classify_grid_rois(rgb_scatter_grid, check_order, item_centers):
-    """
-    item 检测框中心落入网格四边形，则 occupied=1。
-    按 CHECK_ORDER 找到第一个空缺后立即停止。
-    """
+def extract_and_classify_grid_rois(
+    rgb_scatter_grid, check_order, detections, depth_image, depth_scale_m, roi, min_depth_coverage,
+):
+    """Check the requested slots and return the first visible empty candidate."""
     if rgb_scatter_grid is None:
-        print("[WARN] 当前未形成完整 RGB 散点网格")
-        return [], [], None
+        return [], None
 
-    occupancy_list = []
-    roi_results = []
-    row_count = len(rgb_scatter_grid) - 1
+    centers = [get_detection_center(detection) for detection in detections]
+    boxes = [
+        np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+        for x1, y1, x2, y2 in (detection["bbox_xyxy"] for detection in detections)
+        if x2 > x1 and y2 > y1
+    ]
+    left, top, right, bottom = clip_roi(roi, depth_image.shape)
     col_count = len(rgb_scatter_grid[0]) - 1
-    order_to_grid, _ = build_order_maps(check_order)
+    results = []
+    first_empty_roi = None
 
-    for order_index, grid_index in enumerate(order_to_grid):
+    for order_index, grid_index in enumerate(check_order):
         row, col = grid_index_to_row_col(grid_index, col_count)
-        if row < 0 or row >= row_count or col < 0 or col >= col_count:
+        if row < 0 or row >= len(rgb_scatter_grid) - 1:
             continue
-
         quad = np.array([
             rgb_scatter_grid[row][col]["pixel"],
             rgb_scatter_grid[row][col + 1]["pixel"],
@@ -740,15 +742,53 @@ def extract_and_classify_grid_rois(rgb_scatter_grid, check_order, item_centers):
             rgb_scatter_grid[row + 1][col]["pixel"],
         ], dtype=np.float32)
 
-        occupied = int(any(cv2.pointPolygonTest(quad, (float(center[0]), float(center[1])), False) >= 0 for center in item_centers))
-        result = {"grid_index": grid_index, "order_index": order_index, "row": row, "col": col, "occupied": occupied}
-        occupancy_list.append(occupied)
-        roi_results.append(result)
+        state, coverage = check_slot(
+            quad, centers, boxes, depth_image, depth_scale_m,
+            (left, top, right, bottom), min_depth_coverage,
+        )
+        result = {
+            "grid_index": grid_index,
+            "order_index": order_index,
+            "row": row,
+            "col": col,
+            "state": state,
+            "depth_coverage": coverage,
+        }
+        results.append(result)
+        if state == "empty_candidate" and first_empty_roi is None:
+            first_empty_roi = result
 
-        if occupied == 0:
-            return occupancy_list, roi_results, result
+    return results, first_empty_roi
 
-    return occupancy_list, roi_results, None
+
+def check_slot(quad, centers, boxes, depth_image, depth_scale_m, roi, min_depth_coverage):
+    left, top, right, bottom = roi
+    if (
+        not np.isfinite(quad).all()
+        or (quad < [left, top]).any()
+        or (quad >= [right, bottom]).any()
+        or not cv2.isContourConvex(quad)
+        or cv2.contourArea(quad) < 1
+    ):
+        return "unverified", None
+
+    if any(cv2.pointPolygonTest(quad, tuple(center), False) >= 0 for center in centers):
+        return "occupied", None
+
+    center = quad.mean(axis=0)
+    inner = center + (quad - center) * (1 - 2 * ROI_INNER_MARGIN_RATIO)
+    if any(cv2.intersectConvexConvex(inner, box)[0] > 0 for box in boxes):
+        return "unverified", None
+
+    x, y, width, height = cv2.boundingRect(inner)
+    mask = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, np.round(inner - [x, y]).astype(np.int32), 1)
+    depth = depth_image[y:y + height, x:x + width] * depth_scale_m
+    valid = (depth >= MIN_DEPTH_M) & (depth <= MAX_DEPTH_M) & (mask != 0)
+    coverage = np.count_nonzero(valid) / np.count_nonzero(mask)
+    state = "empty_candidate" if coverage >= min_depth_coverage else "unverified"
+    return state, coverage
+
 
 def draw_roi_status(image, rgb_scatter_grid, first_empty_roi):
     """
@@ -928,7 +968,7 @@ def visualize_tag_plane_clouds(tag_planes, roi_3d_centers, first_empty_roi):
 
 def run_tag_task(
     frame, detector, item_model, roi, detection_settings, check_order,
-    remote_mode=False, show_cloud=False,
+    remote_mode=False, show_cloud=False, *, min_slot_depth_coverage=0.25,
 ):
     color_image, depth_image, camera_k, distortion, depth_scale_m = frame
     tag_ids, tag_corners = detect_tags(color_image, detector, roi)
@@ -937,8 +977,9 @@ def run_tag_task(
     visible_tag_ids = set(tag_ids)
     missing_tag_ids = sorted(EXPECTED_TAG_IDS - visible_tag_ids)
 
-    if missing_tag_ids:
-        print(f"[TAG ERROR] AprilTag 数量不足：识别到 {sorted(visible_tag_ids)}，缺少 {missing_tag_ids}")
+    ambiguous = len(tag_ids) != len(visible_tag_ids)
+    if missing_tag_ids or ambiguous:
+        print(f"[TAG] 标签识别不完整或存在重复：识别到 {tag_ids}，缺少 {missing_tag_ids}")
         result_image = color_image.copy()
         result_image = draw_roi_box(result_image, roi, "TAG ROI")
         if detected_tags:
@@ -948,7 +989,11 @@ def run_tag_task(
         if not remote_mode:
             cv2.imshow(WINDOW_RESULT, result_image)
             cv2.waitKey(1)
-        return {"msg": "tag_incomplete", "xyz": None, "radius": None}
+        return {
+            "msg": "tag_ambiguous" if ambiguous else "tag_incomplete",
+            "xyz": None, "radius": None,
+            "observation_code": 5 if ambiguous else 3 if visible_tag_ids else 1,
+        }
 
     tag_planes = {}
     for tag in detected_tags:
@@ -973,8 +1018,11 @@ def run_tag_task(
     tag_center_pixels = get_tag_center_pixels(detected_tags)
     rgb_scatter_grid = build_rgb_scatter_grid(tag_center_pixels)
 
-    item_detections, item_centers = detect_grid_items(item_model, color_image, roi, detection_settings)
-    occupancy_list, roi_results, first_empty_roi = extract_and_classify_grid_rois(rgb_scatter_grid=rgb_scatter_grid, check_order=check_order, item_centers=item_centers)
+    item_detections = detect_objects_in_roi(model=item_model, image=color_image, roi=roi, **detection_settings)
+    slot_results, first_empty_roi = extract_and_classify_grid_rois(
+        rgb_scatter_grid, check_order, item_detections, depth_image,
+        depth_scale_m, roi, min_slot_depth_coverage,
+    )
 
     result_image = draw_result(color_image, detected_tags, completed_centers, sources, rgb_scatter_grid, camera_k, distortion)
     result_image = draw_detections(result_image, item_detections, item_model.names)
@@ -1008,18 +1056,24 @@ def run_tag_task(
 
     print("[ROI_OCCUPANCY]")
     print(f"  检查顺序 CHECK_ORDER = {check_order}")
-    print(f"  已检查结果：{occupancy_list}")
+    print(f"  已检查结果：{[slot['state'] for slot in slot_results]}")
 
     if first_empty_roi is None:
         print("[RETURN] 未发现空缺位置")
-        return {"msg": "no_empty_roi", "xyz": None, "radius": None}
+        unverified = not slot_results or any(slot["state"] == "unverified" for slot in slot_results)
+        all_occupied = len(slot_results) == GRID_ROWS * GRID_COLS and not unverified
+        return {
+            "msg": "slot_unverified" if unverified else "no_empty_roi",
+            "xyz": None, "radius": None,
+            "observation_code": 8 if all_occupied else 3,
+        }
 
     grid_index = first_empty_roi["grid_index"]
     order_index = first_empty_roi["order_index"]
     center = roi_3d_centers.get(grid_index)
 
-    if center is None:
-        print(f"[WARN] grid_index={grid_index} 没有对应三维坐标")
+    if center is None or not np.isfinite(center).all() or center[2] <= 0:
+        print(f"[WARN] grid_index={grid_index} 没有有效的三维坐标")
         return {"msg": "tag_grid_center_missing", "xyz": None, "radius": None}
 
     print(f"[NEXT_EMPTY] roi_{order_index} | grid_index={grid_index} | center=[{center[0]:.6f}, {center[1]:.6f}, {center[2]:.6f}] m")
@@ -1027,7 +1081,13 @@ def run_tag_task(
     if show_cloud and not remote_mode:
         visualize_tag_plane_clouds(tag_planes=tag_planes, roi_3d_centers=roi_3d_centers, first_empty_roi=first_empty_roi)
 
-    return {"msg": "ok", "xyz": [float(value) for value in center], "radius": None}
+    return {
+        "msg": "ok",
+        "xyz": [float(value) for value in center],
+        "radius": None,
+        "slot_id": grid_index,
+        "quality": {"depth_coverage": first_empty_roi["depth_coverage"]},
+    }
 
 
 def tag_detect():
@@ -1063,6 +1123,7 @@ def tag_detect():
                         frame, detector, item_model, profile["tag_roi"],
                         config["detection"], config["tag"]["check_order"],
                         remote_mode=remote_mode, show_cloud=display["show_point_cloud"],
+                        min_slot_depth_coverage=config["tag"]["min_slot_depth_coverage"],
                     )
     finally:
         if not remote_mode:

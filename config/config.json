@@ -39,7 +39,9 @@
     "bind_host": "*",
     "server_host": "127.0.0.1",
     "port": 5555,
-    "timeout_ms": 10000
+    "timeout_ms": 10000,
+    "processing_timeout_ms": 5000,
+    "capture_timeout_ms": 1000
   },
   "model": {
     "engine": "weights/item_jetson.engine",
@@ -50,7 +52,15 @@
     "iou_threshold": 0.35,
     "target_class_ids": null
   },
+  "piston": {
+    "nominal_radius_mm": 40,
+    "radius_tolerance_percent": 12.5,
+    "min_depth_coverage": 0.35,
+    "min_plane_inlier_ratio": 0.5,
+    "stationarity": null
+  },
   "tag": {
+    "min_slot_depth_coverage": 0.25,
     "check_order": [2, 3, 8, 9, 14, 15, 0, 1, 4, 5, 6, 7, 10, 11, 12, 13, 16, 17]
   },
   "display": {
