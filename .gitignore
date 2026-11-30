@@ -1,0 +1,32 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/.venv/
+/venv/
+/.conda/
+/.env
+/.env.*
+!/.env.example
+
+# Runtime output and local datasets
+/debug/
+/log/
+/Log/
+/data/
+/tools/data/
+/runs/
+
+# Generated TensorRT engines and downloaded auto-labeling weights
+/weights/*.engine
+!/weights/item.engine
+/weights/*.plan
+/yoloe-26s-seg.pt
+
+# Machine-specific settings
+/scripts/proxy.sh
+/.agents/
+/.aws/
+/.codex/
