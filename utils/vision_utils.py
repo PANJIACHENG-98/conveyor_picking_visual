@@ -1,4 +1,10 @@
 # coding: utf-8
+# 视觉任务共用的推理、点云与绘图工具
+# 封装 YOLO 推理与类别筛选，将结果整理为 bbox_xyxy、置信度和类别 ID。
+# 对 ROI 做边界裁剪，在局部图像检测后将检测框换回整图像素坐标，并绘制检测框和中心红点。
+# 把原始深度乘比例换算为米，用相机内参和畸变参数反投影成三维点云，再用 RANSAC 拟合平面。
+# 还提供彩色与深度拼图、点云调试显示，以及终端快捷键读取。
+
 import os
 import select
 import sys
@@ -213,9 +219,11 @@ def draw_detections(
     detections,
     class_names,
     selected_index=None,
+    *,
+    bbox_center_as_cross=False,
 ):
     """
-    绘制检测框和红色中心点。
+    绘制检测框，中心点可用白色十字标记以区别于拟合圆心。
 
     颜色约定：
         绿色：普通候选目标
@@ -244,7 +252,7 @@ def draw_detections(
             thickness = 3
         else:
             color = (0, 255, 0)
-            status = "candidate"
+            status = detection.get("status", "candidate")
             thickness = 2
 
         cv2.rectangle(
@@ -267,7 +275,10 @@ def draw_detections(
         )
 
     for center in centers:
-        cv2.circle(vis, center, 5, (0, 0, 255), cv2.FILLED, cv2.LINE_AA)
+        if bbox_center_as_cross:
+            cv2.drawMarker(vis, center, (255, 255, 255), cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
+        else:
+            cv2.circle(vis, center, 5, (0, 0, 255), cv2.FILLED, cv2.LINE_AA)
 
     return vis
 
@@ -372,6 +383,8 @@ def fit_plane_and_normal(
     distance_threshold_m,
     min_points,
     num_iterations,
+    *,
+    ransac_n=3,
 ):
     """
     使用 RANSAC 拟合 ROI 主平面。
@@ -389,7 +402,7 @@ def fit_plane_and_normal(
 
     plane_model, inliers = pcd.segment_plane(
         distance_threshold=distance_threshold_m,
-        ransac_n=3,
+        ransac_n=ransac_n,
         num_iterations=num_iterations,
     )
 

@@ -1,5 +1,13 @@
+# 统一的 RGB-D 相机接口
+# 通过 camera.active 选择 RealSense 或奥比中光 SDK，并按对应配置打开指定序列号和分辨率的流。
+# 输出 BGR 彩色图、对齐到彩色像素网格的 uint16 深度图、彩色内参和 depth_scale_m。
+# 深度原值乘以 depth_scale_m 得到米。深度和彩色图通过相同像素坐标取值。
+# read_capture 清理排队帧，按各流的源帧时间戳去重，再换算到 Jetson 单调时钟估算源图年龄。
+# 仅采集标定图或训练图时可关闭深度流，通过 read 读取彩色帧。
+
 """Capture BGR and raw depth aligned to the same color pixel grid."""
 
+import logging
 import time
 from typing import NamedTuple, Optional
 
@@ -8,6 +16,7 @@ import numpy as np
 
 
 WINDOW_RGBD = "RGB | Aligned Depth"
+LOG = logging.getLogger("vision")
 
 
 class RGBDFrame(NamedTuple):
@@ -21,6 +30,13 @@ class RGBDFrame(NamedTuple):
 class Capture(NamedTuple):
     frame: RGBDFrame
     received_at: float
+    captured_at: float
+    source_ids: tuple
+    source_times: tuple
+
+    @property
+    def source_time(self):
+        return self.source_times[0]
 
 
 class RGBDCamera:
@@ -28,13 +44,20 @@ class RGBDCamera:
         self.name = config["active"]
         profile = config["profiles"][self.name]
         self.image_size = tuple(profile["color"][:2])
-        self.intrinsics = _calibrated_intrinsics(profile["intrinsics"], self.name)
+        self.frame_period = 1 / (min(profile["color"][2], profile["depth"][2]) if enable_depth else profile["color"][2])
+        self.last_source_ids = None
+        self.last_source_times = None
+        self.source_clock_offsets = None
+        self.counter_rollback_reported = False
+        self.intrinsics = calibrated_intrinsics(profile["intrinsics"], self.name)
         self.enable_depth = enable_depth
         backends = {"realsense": _RealSense, "orbbec": _Orbbec}
         self.backend = backends[self.name](profile, enable_depth)
 
     def __enter__(self):
         self.backend.start()
+        self.last_source_ids = self.last_source_times = self.source_clock_offsets = None
+        self.counter_rollback_reported = False
         return self
 
     def __exit__(self, *exc_info):
@@ -48,8 +71,9 @@ class RGBDCamera:
         return None if capture is None else capture.frame
 
     def read_capture(self, timeout_ms, *, fresh=False):
+        started = time.monotonic()
+        deadline = started + timeout_ms / 1000
         if fresh:
-            deadline = time.monotonic() + timeout_ms / 1000
             if not self.backend.discard_pending(deadline):
                 return None
         while True:
@@ -59,25 +83,42 @@ class RGBDCamera:
                     return None
             images = self.backend.read(timeout_ms)
             if images is not None:
-                break
+                color, depth, depth_scale_m, received_at, source_ids, source_times = images
+                if np.isfinite(source_times).all() and (
+                    self.last_source_times is None
+                    or all(new > old for new, old in zip(source_times, self.last_source_times))
+                ):
+                    break
             if not fresh:
                 return None
-        color, depth, depth_scale_m, received_at = images
+        if (self.last_source_ids is not None and not self.counter_rollback_reported
+            and any(new < old for new, old in zip(source_ids, self.last_source_ids))):
+            LOG.warning("%s 帧计数回退 %s → %s，源帧时间戳均更新，继续取图",
+                        self.name, self.last_source_ids, source_ids)
+            self.counter_rollback_reported = True
+        self.last_source_ids, self.last_source_times = source_ids, source_times
+
+        # Map each clock independently and age the pair from its older frame.
+        offsets = tuple(received_at - stamp for stamp in source_times)
+        if self.source_clock_offsets is not None:
+            offsets = tuple(min(old, new) for old, new in zip(self.source_clock_offsets, offsets))
+        self.source_clock_offsets = offsets
+        captured_at = min(started, *(stamp + offset for stamp, offset in zip(source_times, offsets))) - self.frame_period
         width, height = self.image_size
         if color.shape != (height, width, 3) or color.dtype != np.uint8:
             raise RuntimeError(f"{self.name} 彩色帧与配置不符：{color.shape} {color.dtype}")
         if not self.enable_depth:
-            return Capture(RGBDFrame(color, None, None, None, None), received_at)
+            return Capture(RGBDFrame(color, None, None, None, None), received_at, captured_at, source_ids, source_times)
         if depth.shape != (height, width) or depth.dtype != np.uint16:
             raise RuntimeError(f"{self.name} 深度对齐尺寸或格式异常：{depth.shape} {depth.dtype}")
         if not np.isfinite(depth_scale_m) or depth_scale_m <= 0:
             raise RuntimeError(f"{self.name} 深度比例无效：{depth_scale_m}")
         if self.intrinsics is None:
             self.intrinsics = self.factory_rgb_intrinsics()
-        return Capture(RGBDFrame(color, depth, *self.intrinsics, depth_scale_m), received_at)
+        return Capture(RGBDFrame(color, depth, *self.intrinsics, depth_scale_m), received_at, captured_at, source_ids, source_times)
 
 
-def _calibrated_intrinsics(data, name):
+def calibrated_intrinsics(data, name):
     if data is None:
         return None
     matrix = np.asarray(data["camera_matrix"], dtype=np.float64)
@@ -134,22 +175,45 @@ class _RealSense:
         self.pipeline.poll_for_frames()  # Fetches the latest queued set and drops older sets.
         return time.monotonic() < deadline
 
+    def frame_arrival_time(self, frame):
+        # get_timestamp() can change clock domains with SDK metadata availability.
+        arrival = self.rs.frame_metadata_value.time_of_arrival
+        if frame.supports_frame_metadata(arrival):
+            stamp_ms = frame.get_frame_metadata(arrival)
+            if stamp_ms > 0:
+                return stamp_ms / 1000
+        if frame.get_frame_timestamp_domain() == self.rs.timestamp_domain.system_time:
+            stamp_ms = frame.get_timestamp()
+            if stamp_ms > 0:
+                return stamp_ms / 1000
+        return float("nan")
+
     def read(self, timeout_ms):
         ready, frames = self.pipeline.try_wait_for_frames(timeout_ms)
         if not ready:
             return None
         received_at = time.monotonic()
+        color = frames.get_color_frame()
+        if not color:
+            return None
+        source_ids = (color.get_frame_number(),)
+        source_times = (self.frame_arrival_time(color),)
         if self.align is not None:
+            depth = frames.get_depth_frame()
+            if not depth:
+                return None
+            source_ids += (depth.get_frame_number(),)
+            source_times += (self.frame_arrival_time(depth),)
             frames = self.align.process(frames)
         color = frames.get_color_frame()
         if not color:
             return None
         if self.align is None:
-            return np.array(color.get_data()), None, None, received_at
+            return np.array(color.get_data()), None, None, received_at, source_ids, source_times
         depth = frames.get_depth_frame()
         if not depth:
             return None
-        return np.array(color.get_data()), np.array(depth.get_data()), float(depth.get_units()), received_at
+        return np.array(color.get_data()), np.array(depth.get_data()), float(depth.get_units()), received_at, source_ids, source_times
 
     def factory_rgb_intrinsics(self):
         color_profile = self.profile.get_stream(self.rs.stream.color).as_video_stream_profile()
@@ -218,6 +282,8 @@ class _Orbbec:
         raise RuntimeError(f"奥比中光 {sensor} 不支持配置的 {width}×{height}@{fps}")
 
     def start(self):
+        if self.align is not None:
+            self.pipeline.enable_frame_sync()
         self.pipeline.start(self.config)
 
     def stop(self):
@@ -234,7 +300,17 @@ class _Orbbec:
         if not frames:
             return None
         received_at = time.monotonic()
+        color = frames.get_color_frame()
+        if not color:
+            return None
+        source_ids = (color.get_index(),)
+        source_times = (color.get_timestamp_us() / 1_000_000,)
         if self.align is not None:
+            depth = frames.get_depth_frame()
+            if not depth:
+                return None
+            source_ids += (depth.get_index(),)
+            source_times += (depth.get_timestamp_us() / 1_000_000,)
             aligned = self.align.process(frames)
             if not aligned:
                 return None
@@ -246,7 +322,7 @@ class _Orbbec:
         if not color:
             return None
         if self.align is None:
-            return self._color_to_bgr(color), None, None, received_at
+            return self._color_to_bgr(color), None, None, received_at, source_ids, source_times
 
         depth = frames.get_depth_frame()
         if not depth:
@@ -255,7 +331,7 @@ class _Orbbec:
             depth.get_height(), depth.get_width()
         )
         scale_m = float(depth.get_depth_scale()) / 1000.0
-        return self._color_to_bgr(color), depth_image.copy(), scale_m, received_at
+        return self._color_to_bgr(color), depth_image.copy(), scale_m, received_at, source_ids, source_times
 
     def _color_to_bgr(self, frame):
         width, height = frame.get_width(), frame.get_height()

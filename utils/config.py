@@ -1,3 +1,9 @@
+# 视觉运行配置读取与校验
+# load_config 合并 system_config.json 和 tuning_config.json，供服务、客户端和调试工具共享。
+# 校验当前相机的序列号、图像尺寸和 ROI，以及网络超时、模型配置、检测阈值、码位顺序和显示参数。
+# 读取活塞的先验尺寸、点云拟合和 V1 稳定窗口设置。旧版拟合参数会归入 piston.fitting。
+# 相机 ROI 使用像素坐标，活塞先验半径使用毫米。网络超时和 V1 时间窗口使用毫秒。
+
 """Read the runtime configuration shared by the vision server and client."""
 
 import json
@@ -6,18 +12,100 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = PROJECT_ROOT / "config" / "config.json"
+SYSTEM_CONFIG_PATH = PROJECT_ROOT / "config" / "system_config.json"
+TUNING_CONFIG_PATH = SYSTEM_CONFIG_PATH.with_name("tuning_config.json")
+LEGACY_CONFIG_PATH = SYSTEM_CONFIG_PATH.with_name("config.json")
 CAMERA_TYPES = ("realsense", "orbbec")
+TUNING_SECTIONS = {"detection", "piston", "vision_v1", "tag", "display"}
+PISTON_FITTING_DEFAULTS = {
+    "min_depth_m": 0.15,
+    "max_depth_m": 2.0,
+    "min_depth_coverage": 0.35,
+    "legacy_box_shrink_ratio": 0.05,
+    "plane_distance_threshold_mm": 4.0,
+    "min_plane_points": 100,
+    "ransac_sample_points": 3,
+    "ransac_iterations": 1000,
+    "min_plane_inlier_ratio": 0.5,
+    "min_circle_hull_points": 6,
+    "circle_direction_count": 32,
+    "max_circle_residual_ratio": 0.07,
+}
+
+
+def piston_fitting_settings(piston, v1=None):
+    """Resolve older configs and use explicit piston.fitting values first."""
+    settings = dict(PISTON_FITTING_DEFAULTS)
+    for key in ("min_depth_coverage", "min_plane_inlier_ratio"):
+        if key in piston:
+            settings[key] = piston[key]
+    if v1 is not None and "max_circle_residual_ratio" in v1:
+        settings["max_circle_residual_ratio"] = v1["max_circle_residual_ratio"]
+    fitting = piston.get("fitting", {})
+    if not isinstance(fitting, dict):
+        raise ValueError("piston.fitting 须为 JSON 对象")
+    invalid = fitting.keys() - settings.keys()
+    if invalid:
+        raise ValueError(f"piston.fitting 含未知参数 {', '.join(sorted(invalid))}")
+    settings.update(fitting)
+    return settings
+
+
+def _validate_piston_fitting(settings):
+    for field in ("min_depth_m", "max_depth_m", "plane_distance_threshold_mm"):
+        value = settings[field]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"piston.fitting.{field} 须为有限正数")
+    if settings["min_depth_m"] >= settings["max_depth_m"]:
+        raise ValueError("piston.fitting.min_depth_m 须小于 max_depth_m")
+
+    shrink = settings["legacy_box_shrink_ratio"]
+    if type(shrink) not in (int, float) or not 0 <= shrink < 0.5:
+        raise ValueError("piston.fitting.legacy_box_shrink_ratio 须大于等于 0 且小于 0.5")
+    for field in ("min_depth_coverage", "min_plane_inlier_ratio", "max_circle_residual_ratio"):
+        _validate_ratio(settings[field], f"piston.fitting.{field}", positive=field == "max_circle_residual_ratio")
+
+    minimums = {
+        "min_plane_points": 3, "ransac_sample_points": 3, "ransac_iterations": 1,
+        "min_circle_hull_points": 3, "circle_direction_count": 4,
+    }
+    for field, minimum in minimums.items():
+        if type(settings[field]) is not int or settings[field] < minimum:
+            raise ValueError(f"piston.fitting.{field} 须为不小于 {minimum} 的整数")
+    if settings["ransac_sample_points"] > settings["min_plane_points"]:
+        raise ValueError("piston.fitting.ransac_sample_points 须小于等于 min_plane_points")
 
 
 def load_config():
     try:
-        with CONFIG_PATH.open(encoding="utf-8") as stream:
-            config = json.load(stream)
+        if not SYSTEM_CONFIG_PATH.exists() and not TUNING_CONFIG_PATH.exists() and LEGACY_CONFIG_PATH.is_file():
+            config = _read_config_file(LEGACY_CONFIG_PATH)
+        else:
+            config = _read_config_file(SYSTEM_CONFIG_PATH)
+            tuning = _read_config_file(TUNING_CONFIG_PATH)
+            for name, settings in tuning.items():
+                shared = config.setdefault(name, {})
+                if name not in TUNING_SECTIONS or not isinstance(settings, dict) or not isinstance(shared, dict):
+                    raise ValueError(f"{TUNING_CONFIG_PATH.name} 中的栏目 {name} 无效")
+                duplicates = shared.keys() & settings.keys()
+                if duplicates:
+                    raise ValueError(f"两个文件重复设置 {name} 下的参数 {', '.join(sorted(duplicates))}")
+                shared.update(settings)
         _validate_config(config)
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise ValueError(f"配置读取失败 {CONFIG_PATH}：{error}") from error
+        raise ValueError(f"配置读取失败：{error}") from error
     return config
+
+
+def _read_config_file(path):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}：{error}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} 须为 JSON 对象")
+    return data
 
 
 def _validate_config(config):
@@ -90,18 +178,11 @@ def _validate_config(config):
         if not (type(diameter) in (int, float) and math.isfinite(diameter) and diameter > 0):
             raise ValueError("旧配置的 piston.diameter_mm 须为有限正数")
         piston["nominal_radius_mm"] = diameter / 2
-    radius_mm = piston.get("nominal_radius_mm")
-    if radius_mm is not None and not (
-        type(radius_mm) in (int, float) and math.isfinite(radius_mm) and radius_mm > 0
-    ):
-        raise ValueError("piston.nominal_radius_mm 须为有限正数或 null")
     tolerance = piston.get("radius_tolerance_percent")
     if tolerance is not None and (
-        type(tolerance) not in (int, float) or not 0 < tolerance < 100 or radius_mm is None
+        type(tolerance) not in (int, float) or not 0 < tolerance < 100
     ):
-        raise ValueError("piston.radius_tolerance_percent 须大于 0、小于 100，且须同时配置先验半径")
-    _validate_ratio(piston.setdefault("min_depth_coverage", 0.35), "piston.min_depth_coverage")
-    _validate_ratio(piston.setdefault("min_plane_inlier_ratio", 0.5), "piston.min_plane_inlier_ratio")
+        raise ValueError("piston.radius_tolerance_percent 须大于 0、小于 100")
     stationarity = piston.setdefault("stationarity", None)
     if stationarity is not None:
         for field in ("sample_count", "min_span_ms"):
@@ -115,6 +196,32 @@ def _validate_config(config):
                 raise ValueError(f"piston.stationarity.{field} 须为有限正数")
         _validate_ratio(stationarity["min_iou"], "piston.stationarity.min_iou", positive=True)
 
+    v1 = config["vision_v1"]
+    fitting = piston_fitting_settings(piston, v1)
+    _validate_piston_fitting(fitting)
+    piston["fitting"] = fitting
+    piston.pop("min_depth_coverage", None)
+    piston.pop("min_plane_inlier_ratio", None)
+    v1.pop("max_circle_residual_ratio", None)
+    if not isinstance(v1["profile_id"], str) or not v1["profile_id"].strip():
+        raise ValueError("vision_v1.profile_id 须为非空字符串")
+    if type(v1["require_conveyor_feedback"]) is not bool:
+        raise ValueError("vision_v1.require_conveyor_feedback 须为布尔值")
+    for field in ("detection_hz", "max_frame_age_ms"):
+        if type(v1[field]) is not int or v1[field] <= 0:
+            raise ValueError(f"vision_v1.{field} 须为正整数")
+    stable = v1["stability"]
+    for field in ("sample_count", "min_span_ms", "max_gap_ms"):
+        if type(stable[field]) is not int or stable[field] <= 0:
+            raise ValueError(f"vision_v1.stability.{field} 须为正整数")
+    if stable["sample_count"] < 2 or stable["min_span_ms"] >= processing_timeout:
+        raise ValueError("V1 静止窗口至少需要两帧且须小于单次处理预算")
+    _validate_ratio(stable["min_iou"], "vision_v1.stability.min_iou", positive=True)
+    for field in ("max_shift_px", "max_shift_m"):
+        value = stable[field]
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"vision_v1.stability.{field} 须为有限正数")
+
     tag = config["tag"]
     _validate_ratio(tag.setdefault("min_slot_depth_coverage", 0.25), "tag.min_slot_depth_coverage")
     check_order = tag["check_order"]
@@ -124,6 +231,11 @@ def _validate_config(config):
         raise ValueError("tag.check_order 须为由 0 至 17 组成的非空列表，格号不能重复")
 
     display = config["display"]
+    port = display["mjpeg_port"]
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535 or port == network["port"]):
+        raise ValueError("display.mjpeg_port 须为独立的 TCP 端口或 null")
+    if type(display["mjpeg_fps"]) is not int or display["mjpeg_fps"] <= 0:
+        raise ValueError("display.mjpeg_fps 须为正整数")
     if display["remote_mode"] is not None and type(display["remote_mode"]) is not bool:
         raise ValueError("display.remote_mode 须为 true、false 或 null")
     if type(display["scale"]) not in (int, float) or not math.isfinite(display["scale"]) or display["scale"] <= 0:

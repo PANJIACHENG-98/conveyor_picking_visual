@@ -1,4 +1,11 @@
 # coding: utf-8
+# 旧任务 1 的料盒空位检测
+# 在 tag_roi 内识别 ID 0 至 3 的四个 AprilTag，从各标签区域的深度点云拟合平面并恢复三维中心。
+# 按标签位置生成 3 行 × 6 列网格，根据 YOLO 检测框与格子的关系、格子边界和有效深度覆盖率筛选空位。
+# 按 tag.check_order 选出第一个空位候选，返回固定 slot_id 和相机坐标系下的格子中心，单位为米。
+# 标签缺失、重复或三维定位失败时给出相应状态。生成的标注图写入 debug/tag.png。
+# 使用 python -m tasks.tag_detect 可检查标签、网格和空位判定。
+
 import cv2
 import numpy as np
 import open3d as o3d
@@ -64,9 +71,6 @@ PLANE_DISTANCE_THRESHOLD_M = 0.003
 PLANE_MIN_POINTS = 30
 PLANE_NUM_ITERATIONS = 500
 
-# 仅当 1、2、3、4 全部成功定位时更新
-LAST_FULL_TAG_CENTERS = {}
-
 
 def grid_index_to_row_col(grid_index, col_count=6):
     row = grid_index // col_count
@@ -74,62 +78,19 @@ def grid_index_to_row_col(grid_index, col_count=6):
     return row, col
 
 
-def build_order_maps(check_order):
-    """
-    返回：
-        order_to_grid: 第几个检查 -> 对应哪个 grid_index
-        grid_to_order: 某个 grid_index -> 它在第几个检查
-    """
-    order_to_grid = list(check_order)
-    grid_to_order = {grid_index: order_index for order_index, grid_index in enumerate(check_order)}
-    return order_to_grid, grid_to_order
-
-def draw_roi_order_labels(image, rgb_scatter_grid, check_order):
-    """
-    在每个 ROI 中心显示真实放置顺序编号。
-    显示内容例如：
-        0, 1, 2...
-    或者：
-        roi_0, roi_1...
-    """
-    if rgb_scatter_grid is None:
+def draw_slot_labels(image, grid, slots):
+    if grid is None:
         return image
+    colors = {"occupied": (0, 0, 255), "unverified": (0, 190, 255), "empty_candidate": (0, 255, 0)}
+    for slot in slots:
+        row, col = slot["row"], slot["col"]
+        corners = np.array([grid[row][col]["pixel"], grid[row][col + 1]["pixel"],
+                            grid[row + 1][col + 1]["pixel"], grid[row + 1][col]["pixel"]])
+        center = np.round(corners.mean(axis=0)).astype(np.int32)
+        cv2.putText(image, f'#{slot["grid_index"]}', tuple(center), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, colors[slot["state"]], 2, cv2.LINE_AA)
+    return image
 
-    result_image = image.copy()
-    _, grid_to_order = build_order_maps(check_order)
-
-    row_count = len(rgb_scatter_grid) - 1
-    col_count = len(rgb_scatter_grid[0]) - 1
-
-    for row in range(row_count):
-        for col in range(col_count):
-            grid_index = row * col_count + col
-            order_index = grid_to_order.get(grid_index, None)
-
-            if order_index is None:
-                continue
-
-            corners = np.array([
-                rgb_scatter_grid[row][col]["pixel"],
-                rgb_scatter_grid[row][col + 1]["pixel"],
-                rgb_scatter_grid[row + 1][col + 1]["pixel"],
-                rgb_scatter_grid[row + 1][col]["pixel"],
-            ], dtype=np.float64)
-
-            center = np.round(corners.mean(axis=0)).astype(np.int32)
-
-            cv2.putText(
-                result_image,
-                f"{order_index}",
-                (int(center[0]) - 10, int(center[1]) + 5),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.65,
-                (0, 255, 255),
-                2,
-                cv2.LINE_AA,
-            )
-
-    return result_image
 
 # ============================================================
 # AprilTag 16h5
@@ -336,101 +297,6 @@ def fit_plane_and_symmetric_box(points):
 # ============================================================
 # 遮挡推算
 # ============================================================
-
-def estimate_rigid_transform(source_points, target_points):
-    source_center = source_points.mean(axis=0)
-    target_center = target_points.mean(axis=0)
-    covariance = (source_points - source_center).T @ (target_points - target_center)
-    u, _, vt = np.linalg.svd(covariance)
-    rotation = vt.T @ u.T
-
-    if np.linalg.det(rotation) < 0:
-        vt[-1] *= -1
-        rotation = vt.T @ u.T
-
-    translation = target_center - rotation @ source_center
-    return rotation, translation
-
-
-def rotation_align_vectors(source_vector, target_vector):
-    source_vector = source_vector / (np.linalg.norm(source_vector) + 1e-12)
-    target_vector = target_vector / (np.linalg.norm(target_vector) + 1e-12)
-
-    cross = np.cross(source_vector, target_vector)
-    dot = float(np.clip(np.dot(source_vector, target_vector), -1.0, 1.0))
-    cross_norm = np.linalg.norm(cross)
-
-    if cross_norm < 1e-10:
-        if dot > 0:
-            return np.eye(3)
-
-        helper = np.array([1.0, 0.0, 0.0]) if abs(source_vector[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-        axis = np.cross(source_vector, helper)
-        axis /= np.linalg.norm(axis) + 1e-12
-        return 2.0 * np.outer(axis, axis) - np.eye(3)
-
-    skew = np.array([
-        [0.0, -cross[2], cross[1]],
-        [cross[2], 0.0, -cross[0]],
-        [-cross[1], cross[0], 0.0],
-    ])
-
-    return np.eye(3) + skew + skew @ skew * ((1.0 - dot) / (cross_norm ** 2))
-
-
-def complete_tag_centers(measured_centers):
-    """
-    使用最近一次完整结果补齐遮挡标签。
-
-    返回：
-        completed_centers：补齐后的 1～4 标签中心
-        sources：measured / inferred / cached
-        mode：当前补齐方式
-    """
-    global LAST_FULL_TAG_CENTERS
-
-    measured_centers = {tag_id: np.asarray(center, dtype=np.float64) for tag_id, center in measured_centers.items() if tag_id in EXPECTED_TAG_IDS}
-    visible_ids = sorted(measured_centers.keys())
-
-    if set(visible_ids) == EXPECTED_TAG_IDS:
-        LAST_FULL_TAG_CENTERS = {tag_id: center.copy() for tag_id, center in measured_centers.items()}
-        return measured_centers, {tag_id: "measured" for tag_id in visible_ids}, "full_update"
-
-    if not LAST_FULL_TAG_CENTERS:
-        return measured_centers, {tag_id: "measured" for tag_id in visible_ids}, "no_full_cache"
-
-    if len(visible_ids) == 0:
-        cached = {tag_id: center.copy() for tag_id, center in LAST_FULL_TAG_CENTERS.items()}
-        return cached, {tag_id: "cached" for tag_id in cached}, "all_hidden_last_known"
-
-    source_points = np.array([LAST_FULL_TAG_CENTERS[tag_id] for tag_id in visible_ids])
-    target_points = np.array([measured_centers[tag_id] for tag_id in visible_ids])
-
-    if len(visible_ids) >= 3:
-        rotation, translation = estimate_rigid_transform(source_points, target_points)
-        mode = "rigid_transform"
-    elif len(visible_ids) == 2:
-        rotation = rotation_align_vectors(source_points[1] - source_points[0], target_points[1] - target_points[0])
-        translation = target_points.mean(axis=0) - rotation @ source_points.mean(axis=0)
-        mode = "two_point_transform"
-    else:
-        rotation = np.eye(3)
-        translation = target_points[0] - source_points[0]
-        mode = "translation_only"
-
-    completed = {}
-    sources = {}
-
-    for tag_id in sorted(EXPECTED_TAG_IDS):
-        if tag_id in measured_centers:
-            completed[tag_id] = measured_centers[tag_id]
-            sources[tag_id] = "measured"
-        else:
-            completed[tag_id] = rotation @ LAST_FULL_TAG_CENTERS[tag_id] + translation
-            sources[tag_id] = "inferred"
-
-    return completed, sources, mode
-
 
 def get_tag_center_pixels(detected_tags):
     """获取当前实际识别到的 4 个码的二维中心像素坐标。"""
@@ -793,7 +659,7 @@ def check_slot(quad, centers, boxes, depth_image, depth_scale_m, roi, min_depth_
 def draw_roi_status(image, rgb_scatter_grid, first_empty_roi):
     """
     只在结果图上标出“第一个空缺 ROI”。
-    用红色圆圈标记，并显示 roi_顺序号。
+    用红色圆圈标记，并显示固定 slot_id。
     """
     if rgb_scatter_grid is None or first_empty_roi is None:
         return image
@@ -802,7 +668,7 @@ def draw_roi_status(image, rgb_scatter_grid, first_empty_roi):
 
     row = first_empty_roi["row"]
     col = first_empty_roi["col"]
-    order_index = first_empty_roi["order_index"]
+    slot_id = first_empty_roi["grid_index"]
 
     corners = np.array([
         rgb_scatter_grid[row][col]["pixel"],
@@ -816,7 +682,7 @@ def draw_roi_status(image, rgb_scatter_grid, first_empty_roi):
     cv2.circle(result_image, tuple(center), 18, (0, 0, 255), 3)
     cv2.putText(
         result_image,
-        f"roi_{order_index}",
+        f"slot {slot_id}",
         (int(center[0]) + 10, int(center[1]) - 10),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.7,
@@ -968,7 +834,7 @@ def visualize_tag_plane_clouds(tag_planes, roi_3d_centers, first_empty_roi):
 
 def run_tag_task(
     frame, detector, item_model, roi, detection_settings, check_order,
-    remote_mode=False, show_cloud=False, *, min_slot_depth_coverage=0.25,
+    remote_mode=False, show_cloud=False, *, min_slot_depth_coverage=0.25, on_image=None,
 ):
     color_image, depth_image, camera_k, distortion, depth_scale_m = frame
     tag_ids, tag_corners = detect_tags(color_image, detector, roi)
@@ -986,6 +852,8 @@ def run_tag_task(
             cv2.aruco.drawDetectedMarkers(result_image, [tag["corners"].reshape(1, 4, 2).astype(np.float32) for tag in detected_tags], np.array([[tag["id"]] for tag in detected_tags], dtype=np.int32))
         RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(RESULT_PATH), result_image)
+        if on_image is not None:
+            on_image(result_image)
         if not remote_mode:
             cv2.imshow(WINDOW_RESULT, result_image)
             cv2.waitKey(1)
@@ -1011,7 +879,8 @@ def run_tag_task(
         print(f"[TAG ERROR] 标签深度平面拟合不完整：失败 ID={missing_plane_ids}")
         return {"msg": "tag_plane_incomplete", "xyz": None, "radius": None}
 
-    completed_centers, sources, mode = complete_tag_centers(measured_centers)
+    completed_centers = measured_centers
+    sources = {tag_id: "measured" for tag_id in measured_centers}
     scatter_grid_3d = build_3d_scatter_grid(completed_centers)
     roi_3d_centers = build_roi_3d_centers(scatter_grid_3d)
 
@@ -1028,9 +897,11 @@ def run_tag_task(
     result_image = draw_detections(result_image, item_detections, item_model.names)
     result_image = draw_roi_box(result_image, roi, "DETECT ROI")
 
-    result_image = draw_roi_order_labels(image=result_image, rgb_scatter_grid=rgb_scatter_grid, check_order=check_order)
+    result_image = draw_slot_labels(result_image, rgb_scatter_grid, slot_results)
     result_image = draw_roi_status(image=result_image, rgb_scatter_grid=rgb_scatter_grid, first_empty_roi=first_empty_roi)
     RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if on_image is not None:
+        on_image(result_image)
     if cv2.imwrite(str(RESULT_PATH), result_image):
         print(f"[SAVE] 结果已保存：{RESULT_PATH}")
     else:
@@ -1043,7 +914,6 @@ def run_tag_task(
     print("=" * 70)
     print(f"[RESULT] 图像识别到标签：{sorted(tag_ids)}")
     print(f"[RESULT] 成功恢复三维中心：{sorted(measured_centers.keys())}")
-    print(f"[RESULT] 补齐模式：{mode}")
 
     for tag_id in sorted(completed_centers):
         center = completed_centers[tag_id]

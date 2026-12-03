@@ -1,0 +1,43 @@
+{
+  "detection": {
+    "conf_threshold": 0.85,
+    "iou_threshold": 0.35,
+    "target_class_ids": null
+  },
+  "piston": {
+    "radius_tolerance_percent": 50.0,
+    "fitting": {
+      "min_depth_m": 0.15,
+      "max_depth_m": 2.0,
+      "min_depth_coverage": 0.35,
+      "legacy_box_shrink_ratio": 0.05,
+      "plane_distance_threshold_mm": 4.0,
+      "min_plane_points": 100,
+      "ransac_sample_points": 3,
+      "ransac_iterations": 1000,
+      "min_plane_inlier_ratio": 0.3,
+      "min_circle_hull_points": 6,
+      "circle_direction_count": 32,
+      "max_circle_residual_ratio": 0.3
+    },
+    "stationarity": null
+  },
+  "vision_v1": {
+    "detection_hz": 10,
+    "max_frame_age_ms": 800,
+    "stability": {
+      "sample_count": 3,
+      "min_span_ms": 200,
+      "max_gap_ms": 500,
+      "min_iou": 0.4,
+      "max_shift_px": 10,
+      "max_shift_m": 0.01
+    }
+  },
+  "tag": {
+    "min_slot_depth_coverage": 0.25
+  },
+  "display": {
+    "mjpeg_fps": 5
+  }
+}

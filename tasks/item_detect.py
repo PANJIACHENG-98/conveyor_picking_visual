@@ -1,4 +1,11 @@
 # coding: utf-8
+# 活塞检测与三维上表面测量
+# 输入 YOLO 模型、BGR 彩色图、对齐深度图和活塞 ROI。先在整图检测，再以框中心是否落在 ROI 内筛选候选。
+# 把候选框内的有效深度反投影成点云，用 RANSAC 拟合主平面，并检查有效深度比例和平面内点比例。
+# 旧任务 0 优先尝试靠近图像底边中点的候选，返回第一个合格项。旧半径用平面内距离的 95% 分位数估计。
+# V1 对候选的上表面圆形轮廓逐个拟合，按实测半径与先验半径的偏差筛选，返回合格列表及质量信息。
+# 本模块输出相机坐标中的中心和半径，单位为米。python -m tasks.item_detect 可独立查看检测效果。
+
 from functools import lru_cache
 from pathlib import Path
 import cv2
@@ -7,7 +14,7 @@ import torch
 from ultralytics import YOLO
 
 from utils.camera import RGBDCamera, WINDOW_RGBD
-from utils.config import PROJECT_ROOT, load_config
+from utils.config import PISTON_FITTING_DEFAULTS, PROJECT_ROOT, load_config, piston_fitting_settings
 from utils.vision_utils import (
     TerminalKeyReader,
     clip_roi,
@@ -30,16 +37,6 @@ from utils.vision_utils import (
 
 DEBUG_DIR = PROJECT_ROOT / "debug"
 RESULT_IMAGE_PATH = DEBUG_DIR / "item.png"
-
-MIN_DEPTH_M = 0.15
-MAX_DEPTH_M = 2.00
-
-# 检测框向内缩小比例，减少边缘背景干扰
-BOX_SHRINK_RATIO = 0.05
-
-PLANE_DISTANCE_THRESHOLD_M = 0.004
-PLANE_MIN_POINTS = 100
-PLANE_NUM_ITERATIONS = 1000
 
 NORMAL_LENGTH_M = 0.10
 PLANE_CENTER_RADIUS_M = 0.008
@@ -127,6 +124,7 @@ def _warm_up_model(model_path, color_size, detection):
     print(f"[ITEM] end2end={model.predictor.model.end2end}")
 
     print("[ITEM] 模型预热完成")
+    model.vision_weights_path = model_path
     return model
     
 def save_and_show_detection_result(
@@ -179,148 +177,229 @@ def save_and_show_detection_result(
         )
 
         cv2.waitKey(1)
+    return detection_vis
 
-def sort_detections_by_pick_priority(detections, image_shape):
-    """按检测框中心到整张图底边中点的像素距离排序。"""
+
+def bottom_center_distance_squared(detection, image_shape):
+    """检测框中心到整张彩色图底边中点的欧式距离平方，单位为像素平方。"""
     height, width = image_shape[:2]
-    bottom_center_x = width / 2.0
-
-    def distance_squared(detection):
-        center_x, center_y = get_detection_center(detection)
-        return (center_x - bottom_center_x) ** 2 + (center_y - height) ** 2
-
-    return sorted(detections, key=distance_squared)
+    center_x, center_y = get_detection_center(detection)
+    return (center_x - width / 2) ** 2 + (center_y - height) ** 2
 
 # ============================================================
 # 单次 item 检测任务
 # ============================================================
 
-def run_item_task(
-    model,
-    frame,
-    roi,
-    detection_settings,
-    remote_mode=False,
-    show_cloud=False,
-    *,
-    piston=None,
-    save_debug=True,
+def plane_basis(normal):
+    """Return two orthonormal axes spanning the fitted plane."""
+    axis = np.eye(3)[np.argmin(np.abs(normal))]
+    axis = np.cross(normal, axis)
+    axis /= np.linalg.norm(axis)
+    return np.column_stack((axis, np.cross(normal, axis)))
+
+
+def fit_piston_rim(
+    plane, *, direction_count=PISTON_FITTING_DEFAULTS["circle_direction_count"],
+    min_hull_points=PISTON_FITTING_DEFAULTS["min_circle_hull_points"],
 ):
-    """Find the closest valid piston and return its point in camera coordinates."""
+    """Return the fitted center, radius and relative outline residual."""
+    basis = plane_basis(plane["normal"])
+    center = plane["center"]
+    points = (np.asarray(plane["plane_pcd"].points) - center) @ basis
+    hull = cv2.convexHull(points.astype(np.float32)).reshape(-1, 2)
+    if len(hull) < min_hull_points:
+        return None
+    angles = np.arange(direction_count) * (2 * np.pi / direction_count)
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    # For a circle each tangent is exactly one radius away from its center.
+    support = (hull @ directions.T).max(axis=0)
+    design = np.column_stack((directions, np.ones(len(angles))))
+    fit = np.linalg.lstsq(design, support, rcond=None)[0]
+    radius = float(fit[2])
+    if not np.isfinite(fit).all() or radius <= 0:
+        return None
+    residual = float(np.max(np.abs(design @ fit - support)) / radius)
+    return center + basis @ fit[:2], radius, residual
+
+
+def project_piston_rim(center, radius, normal, camera_k, distortion):
+    """Project the 3D circle and its center onto the original BGR image."""
+    angles = np.arange(64) * (2 * np.pi / 64)
+    unit_circle = np.column_stack((np.cos(angles), np.sin(angles)))
+    rim = center + radius * (unit_circle @ plane_basis(normal).T)
+    points = np.vstack((center, rim))
+    if not np.isfinite(points).all() or np.any(points[:, 2] <= 0):
+        return None
+
+    zero = np.zeros(3)
+    pixels, _ = cv2.projectPoints(points, zero, zero, camera_k, distortion)
+    pixels = np.rint(pixels.reshape(-1, 2))
+    if not np.isfinite(pixels).all() or np.any(np.abs(pixels) > np.iinfo(np.int32).max):
+        return None
+    pixels = pixels.astype(np.int32)
+    return tuple(pixels[0]), pixels[1:]
+
+
+def run_item_task(
+    model, frame, roi, detection_settings, remote_mode=False, show_cloud=False,
+    *, piston=None, save_debug=True, v1_tolerance_pct=None, max_circle_residual_ratio=None,
+    on_image=None, include_plane_clouds=False,
+):
+    """Legacy selects the first candidate. V1 measures all distinguishable top faces."""
     piston = piston or {}
-    nominal_radius_mm = piston.get("nominal_radius_mm")
-    tolerance_percent = piston.get("radius_tolerance_percent")
-    radius_range_m = None
-    if nominal_radius_mm is not None and tolerance_percent is not None:
-        tolerance_mm = nominal_radius_mm * (tolerance_percent / 100)
-        radius_range_m = (
-            (nominal_radius_mm - tolerance_mm) / 1000,
-            (nominal_radius_mm + tolerance_mm) / 1000,
-        )
+    v1 = v1_tolerance_pct is not None
+    nominal_mm = piston.get("nominal_radius_mm")
+    tolerance = v1_tolerance_pct if v1 else piston.get("radius_tolerance_percent")
+    fitting = piston_fitting_settings(piston)
+    min_plane_ratio = fitting["min_plane_inlier_ratio"]
+    if max_circle_residual_ratio is None:
+        max_circle_residual_ratio = fitting["max_circle_residual_ratio"]
+    color_image, depth_image, camera_k, distortion, scale = frame
+    all_boxes = detect_objects(model=model, image=color_image, **detection_settings)
+    bounds = clip_roi(roi, color_image.shape)
+    x1, y1, x2, y2 = bounds
+    boxes = []
+    for box in all_boxes:
+        x, y = get_detection_center(box)
+        if x1 <= x < x2 and y1 <= y < y2:
+            boxes.append(box)
+    if not v1:
+        boxes.sort(key=lambda box: bottom_center_distance_squared(box, color_image.shape))
 
-    color_image, depth_image, camera_k, distortion, depth_scale_m = frame
-    frame_detections = detect_objects(model=model, image=color_image, **detection_settings)
-
-    x1, y1, x2, y2 = clip_roi(roi, color_image.shape)
-    detections = []
-    for detection in sort_detections_by_pick_priority(frame_detections, color_image.shape):
-        center_x, center_y = get_detection_center(detection)
-        if x1 <= center_x < x2 and y1 <= center_y < y2:
-            box = np.clip(detection["bbox_xyxy"], [x1, y1, x1, y1], [x2, y2, x2, y2])
-            detections.append({**detection, "bbox_xyxy": box, "original_box": detection["bbox_xyxy"]})
-
-    print(f"[ITEM] ROI 内候选数：{len(detections)}")
-    if frame_detections and not detections:
-        failure = "outside_roi"
-    elif not frame_detections:
-        failure = "no_target"
-    else:
-        failure = "no_valid_plane"
-
-    for index, detection in enumerate(detections):
-        pcd_roi, used_box = make_box_point_cloud(
-            color_image=color_image,
-            depth_image=depth_image,
-            depth_scale_m=depth_scale_m,
-            camera_k=camera_k,
-            distortion=distortion,
-            box_xyxy=detection["bbox_xyxy"],
-            box_shrink_ratio=BOX_SHRINK_RATIO,
-            min_depth_m=MIN_DEPTH_M,
-            max_depth_m=MAX_DEPTH_M,
-        )
-        if used_box is None or not len(pcd_roi.points):
+    failure = "no_valid_plane" if boxes else ("outside_roi" if all_boxes else "no_target")
+    candidates, checks, rim_overlays = [], [], []
+    for index, detection in enumerate(boxes):
+        original = detection["bbox_xyxy"]
+        clipped = np.clip(original, [x1, y1, x1, y1], [x2, y2, x2, y2])
+        check = {"bbox_xyxy": [float(n) for n in original], "confidence": detection["confidence"],
+                 "reason": "no_valid_plane"}
+        checks.append(check)
+        if v1 and (not np.array_equal(original, clipped) or
+                   original[0] <= 0 or original[1] <= 0 or
+                   original[2] >= color_image.shape[1] or original[3] >= color_image.shape[0]):
+            check["reason"] = "clipped_box"
             continue
-
+        pcd, used_box = make_box_point_cloud(
+            color_image, depth_image, scale, camera_k, distortion, clipped,
+            0 if v1 else fitting["legacy_box_shrink_ratio"],
+            fitting["min_depth_m"], fitting["max_depth_m"],
+        )
+        if used_box is None or not len(pcd.points):
+            check["reason"] = "missing_depth"
+            continue
         left, top, right, bottom = used_box
-        depth_coverage = len(pcd_roi.points) / ((right - left) * (bottom - top))
-        if depth_coverage < piston.get("min_depth_coverage", 0.35):
-            print(f"[ITEM] 候选 {index} 深度有效比例不足：{depth_coverage:.3f}")
+        coverage = len(pcd.points) / ((right - left) * (bottom - top))
+        check["depth_coverage"] = coverage
+        if coverage < fitting["min_depth_coverage"]:
+            check["reason"] = "depth_coverage_low"
             continue
-
         plane = fit_plane_and_normal(
-            pcd=pcd_roi,
-            distance_threshold_m=PLANE_DISTANCE_THRESHOLD_M,
-            min_points=PLANE_MIN_POINTS,
-            num_iterations=PLANE_NUM_ITERATIONS,
+            pcd, fitting["plane_distance_threshold_mm"] / 1000, fitting["min_plane_points"],
+            fitting["ransac_iterations"], ransac_n=fitting["ransac_sample_points"],
         )
         if plane is None:
             continue
-
-        inlier_ratio = plane["inlier_count"] / len(pcd_roi.points)
-        radius = float(plane["radius"])
-        center = plane["center"]
-        if (
-            inlier_ratio < piston.get("min_plane_inlier_ratio", 0.5)
-            or not np.isfinite(center).all()
-            or center[2] <= 0
-            or not np.isfinite(radius)
-            or radius <= 0
-        ):
-            print(f"[ITEM] 候选 {index} 平面质量不足：内点比例 {inlier_ratio:.3f}")
+        ratio = plane["inlier_count"] / len(pcd.points)
+        check["plane_inlier_ratio"] = ratio
+        check["min_plane_inlier_ratio"] = min_plane_ratio
+        if ratio < min_plane_ratio:
+            check["reason"] = "plane_inliers_low"
             continue
-
-        if radius_range_m is not None and not radius_range_m[0] <= radius <= radius_range_m[1]:
-            lower_m, upper_m = radius_range_m
-            print(
-                f"[ITEM] 候选 {index} 半径超差：实测 {radius * 1000:.2f} mm，"
-                f"允许 {lower_m * 1000:.2f}–{upper_m * 1000:.2f} mm"
+        center, radius = plane["center"], float(plane["radius"])
+        if v1:
+            check["max_circle_residual_ratio"] = max_circle_residual_ratio
+            measured = fit_piston_rim(
+                plane, direction_count=fitting["circle_direction_count"],
+                min_hull_points=fitting["min_circle_hull_points"],
             )
-            failure = "radius_out_of_range"
+            if measured is None:
+                check["reason"] = "incomplete_outline"
+                continue
+            center, radius, residual = measured
+            check["circle_residual_ratio"] = residual
+            projection = project_piston_rim(center, radius, plane["normal"], camera_k, distortion)
+            if projection is not None:
+                rim_overlays.append((check, projection))
+            if residual > max_circle_residual_ratio:
+                check["reason"] = "circle_residual_high"
+                continue
+        if not np.isfinite(center).all() or center[2] <= 0 or not np.isfinite(radius) or radius <= 0:
             continue
-
+        check["measured_radius_m"] = radius
+        if nominal_mm is not None and tolerance is not None:
+            nominal = nominal_mm / 1000
+            deviation = abs(radius - nominal) / nominal * 100
+            check.update(nominal_radius_m=nominal, deviation_pct=deviation, size_tolerance_pct=tolerance)
+            if deviation > tolerance and not np.isclose(deviation, tolerance, rtol=0, atol=1e-12):
+                check["reason"] = failure = "radius_out_of_range"
+                continue
+        check["reason"] = "ok"
         result = {
-            "msg": "ok",
-            "xyz": [float(value) for value in center],
-            "radius": radius,
-            "nominal_radius_m": nominal_radius_mm / 1000 if nominal_radius_mm is not None else None,
-            "quality": {
-                "confidence": detection["confidence"],
-                "depth_coverage": depth_coverage,
-                "plane_inlier_ratio": inlier_ratio,
-            },
-            "candidate": {
-                "class_id": detection["class_id"],
-                "bbox_xyxy": [float(value) for value in detection["original_box"]],
-            },
+            "msg": "ok", "xyz": center.tolist(), "radius": radius,
+            "nominal_radius_m": nominal_mm / 1000 if nominal_mm is not None else None,
+            "quality": {"confidence": detection["confidence"], "depth_coverage": coverage, "plane_inlier_ratio": ratio},
+            "candidate": {"class_id": detection["class_id"], "bbox_xyxy": check["bbox_xyxy"]},
         }
-
+        if include_plane_clouds:
+            result["plane_clouds"] = (pcd, plane["plane_pcd"])
+        candidates.append(result)
+        if v1:
+            continue
         if save_debug:
-            save_and_show_detection_result(color_image, detections, model.names, index, remote_mode, roi)
+            image = save_and_show_detection_result(color_image, boxes, model.names, index, remote_mode, roi)
+            if on_image is not None:
+                on_image(image)
         if show_cloud and not remote_mode:
-            class_name = get_class_name(model.names, detection["class_id"])
             visualize_plane_result(
-                result=plane,
-                title=f"ROI {index}: {class_name}",
-                normal_length_m=NORMAL_LENGTH_M,
-                plane_center_radius_m=PLANE_CENTER_RADIUS_M,
-                camera_origin_radius_m=CAMERA_ORIGIN_RADIUS_M,
-                camera_coordinate_size_m=CAMERA_COORDINATE_SIZE_M,
+                result=plane, title=f"ROI {index}: {get_class_name(model.names, detection['class_id'])}",
+                normal_length_m=NORMAL_LENGTH_M, plane_center_radius_m=PLANE_CENTER_RADIUS_M,
+                camera_origin_radius_m=CAMERA_ORIGIN_RADIUS_M, camera_coordinate_size_m=CAMERA_COORDINATE_SIZE_M,
             )
         return result
 
+    if v1:
+        labels = {
+            "ok": "3D OK", "clipped_box": "CLIPPED", "missing_depth": "NO DEPTH",
+            "depth_coverage_low": "LOW DEPTH", "no_valid_plane": "NO PLANE",
+            "incomplete_outline": "RIM NO FIT", "radius_out_of_range": "RADIUS FAIL",
+        }
+        status_by_box = {}
+        for check in checks:
+            reason = check["reason"]
+            if reason == "plane_inliers_low":
+                label = f'PLANE {check["plane_inlier_ratio"]:.0%} / {min_plane_ratio:.0%}'
+            elif reason == "circle_residual_high":
+                label = f'RIM {check["circle_residual_ratio"]:.1%} / {max_circle_residual_ratio:.1%}'
+            else:
+                label = labels[reason]
+            status_by_box[tuple(check["bbox_xyxy"])] = label
+        display_boxes = [{**box, "status": status_by_box.get(tuple(box["bbox_xyxy"]), "OUTSIDE")}
+                         for box in all_boxes]
+        overlay = draw_detections(color_image, display_boxes, model.names, bbox_center_as_cross=True)
+        draw_roi_box(overlay, roi, "ITEM ROI")
+        for check, (pixel_center, contour) in rim_overlays:
+            if check["reason"] == "ok":
+                cv2.polylines(overlay, [contour], True, (255, 255, 0), 2, cv2.LINE_AA)
+                cv2.circle(overlay, pixel_center, 5, (0, 0, 255), cv2.FILLED, cv2.LINE_AA)
+            else:
+                cv2.polylines(overlay, [contour], True, (0, 165, 255), 1, cv2.LINE_AA)
+        message = None
+        reasons = {check["reason"] for check in checks}
+        if reasons == {"plane_inliers_low"}:
+            best = max(check["plane_inlier_ratio"] for check in checks)
+            message = f"活塞上表面平面内点率不足（最高 {best:.1%}，要求至少 {min_plane_ratio:.0%}）"
+        elif reasons and reasons <= {"incomplete_outline", "circle_residual_high"}:
+            residuals = [check["circle_residual_ratio"] for check in checks if "circle_residual_ratio" in check]
+            if residuals:
+                message = f"活塞圆轮廓偏差过大（最低 {min(residuals):.1%}，上限 {max_circle_residual_ratio:.1%}）"
+            else:
+                message = "活塞外缘点不足或无法拟合为圆"
+        return {"msg": "ok" if candidates else failure, "candidates": candidates, "checks": checks,
+                "image": overlay, "message": message}
     if save_debug:
-        save_and_show_detection_result(color_image, detections, model.names, None, remote_mode, roi)
+        image = save_and_show_detection_result(color_image, boxes, model.names, None, remote_mode, roi)
+        if on_image is not None:
+            on_image(image)
     return {"msg": failure, "xyz": None, "radius": None}
 
 

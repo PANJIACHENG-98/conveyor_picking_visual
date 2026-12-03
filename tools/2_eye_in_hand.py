@@ -1,3 +1,10 @@
+# 离线手眼标定（Eye-in-Hand）
+# 读取数据目录中的 camera_intrinsics.yaml、分组棋盘格照片及对应的机器人位姿。
+# 位姿可从每组 pose.txt 或数据目录的 pose.json 读取。使用 --data-dir 指定这组标定数据。
+# 通过 PnP 求标定板到相机的位姿，再用 OpenCV 的 Tsai 方法求相机到机器人末端的 4×4 外参。
+# 脚本将矩阵写入数据目录的 RobotCalibration.yml，键为 M，并打印各组平移和旋转差异。
+# 矩阵中的平移以毫米表示，填入运行配置 T_head_camera 前应换算为米。
+
 
 import cv2
 import numpy as np

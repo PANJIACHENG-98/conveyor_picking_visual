@@ -47,23 +47,20 @@
     "engine": "weights/item_jetson.engine",
     "weights": "weights/best.pt"
   },
-  "detection": {
-    "conf_threshold": 0.7,
-    "iou_threshold": 0.35,
-    "target_class_ids": null
-  },
   "piston": {
-    "nominal_radius_mm": 40,
-    "radius_tolerance_percent": 12.5,
-    "min_depth_coverage": 0.35,
-    "min_plane_inlier_ratio": 0.5,
-    "stationarity": null
+    "nominal_radius_mm": 35
+  },
+  "vision_v1": {
+    "profile_id": "conveyor_pick_v1",
+    "require_conveyor_feedback": false
   },
   "tag": {
-    "min_slot_depth_coverage": 0.25,
+    "tray_geometry": null,
+    "slot_record_source": null,
     "check_order": [2, 3, 8, 9, 14, 15, 0, 1, 4, 5, 6, 7, 10, 11, 12, 13, 16, 17]
   },
   "display": {
+    "mjpeg_port": 8088,
     "remote_mode": null,
     "scale": 0.75,
     "show_point_cloud": false

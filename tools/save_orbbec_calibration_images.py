@@ -1,5 +1,11 @@
 # coding:utf-8
-"""Capture calibration images for the camera selected in config.json."""
+# 采集棋盘格等标定用彩色图
+# 根据 camera.active 打开 RealSense 或奥比中光的彩色流，桌面窗口显示当前画面。
+# 读取首帧后，将相机 SDK 提供的出厂彩色内参保存为 camera_intrinsics.yaml。
+# 按空格将当前图像存入 tools/data/<相机>_calibration/<编号>/saved_rgb_image.jpg。
+# 新照片从已有最大编号后继续编号。按 q 或 Esc 退出。
+
+"""Capture calibration images for the camera selected in system_config.json."""
 
 import os
 import re

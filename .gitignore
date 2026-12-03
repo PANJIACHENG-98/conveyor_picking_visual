@@ -21,12 +21,11 @@ __pycache__/
 
 # Generated TensorRT engines and downloaded auto-labeling weights
 /weights/*.engine
-!/weights/item.engine
+!/weights/item_jetson.engine
 /weights/*.plan
 /yoloe-26s-seg.pt
 
 # Machine-specific settings
-/scripts/proxy.sh
 /.agents/
 /.aws/
 /.codex/

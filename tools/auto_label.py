@@ -1,4 +1,9 @@
 # coding: utf-8
+# 训练图片的 YOLOE 批量预标注
+# 从 data/train 读取图片，在第一张参考图上用鼠标框选一个目标，作为 YOLOE 的视觉提示。
+# 对文件夹中的图片推理，默认把检测目标标为类别 0，并把检测框转换为归一化的 YOLO 坐标。
+# 标签 TXT 与图片同目录，标注可通过 LabelImg 检查和修正。可视化和 detections.json 写入 data/yoloe_results。
+
 import json
 import re
 from pathlib import Path

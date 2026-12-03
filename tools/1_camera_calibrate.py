@@ -1,3 +1,9 @@
+# 离线棋盘格内参标定
+# 默认从 data/temp/ 下各编号目录读取 saved_rgb_image.jpg。先核对棋盘格内角点数量和方格边长。
+# 使用 OpenCV 提取亚像素角点，仅采用分辨率一致且角点检测成功的图像求解内参和畸变系数。
+# 运行 python tools/1_camera_calibrate.py 后，内参写入 calibration.yaml 的 cam_K 和 cam_kc。
+# corner_vis 保存角点示意图，reprojection_report.txt 用像素记录总体及逐张重投影误差。
+
 import cv2
 import numpy as np
 import os

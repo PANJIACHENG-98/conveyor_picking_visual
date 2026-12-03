@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="${SCRIPT_DIR}"
+APP_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 PY_FILE="main_camera.py"
 
 CONDA_SH="${CONDA_SH:-${HOME}/miniconda3/etc/profile.d/conda.sh}"

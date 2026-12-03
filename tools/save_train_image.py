@@ -1,4 +1,9 @@
 # -*- coding: utf-8 -*-
+# 交互式采集训练用彩色图片
+# 使用配置选定的相机开启彩色流。窗口提示下一张图的文件名，空格保存 PNG，q 或 Esc 退出。
+# 图片写入当前工作目录下的 data/。保存原始 BGR 彩色画面，窗口文字仅用于提示。
+# START_FROM_ZERO 决定从 0 开始还是接着已有编号保存。从 0 开始可能覆盖同名图片。
+
 import sys
 from pathlib import Path
 
